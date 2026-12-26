@@ -192,6 +192,46 @@ def matrix_to_quaternion(R: np.ndarray) -> list[float]:
     return quat.tolist()
 
 
+def finite_matrix(m, what: str) -> np.ndarray:
+    """4x4 matrix with every NaN / Inf element replaced by the identity's element (JSON cannot store them)."""
+    m = np.array(m, dtype=float)
+    bad = ~np.isfinite(m)
+    if bad.any():
+        _say(f"[nan-fix] {what}: {int(bad.sum())} non-finite matrix element(s) replaced with identity values")
+        m[bad] = np.eye(4)[bad]
+    return m
+
+
+def drop_bad_vertices(name: str, verts: np.ndarray, uvs: np.ndarray, indices: np.ndarray):
+    """NaN / Inf UVs become 0. A triangle touching a NaN / Inf position is collapsed to zero area, so the face count
+    (and with it the material ranges) stays the same."""
+    bad_uv = ~np.isfinite(uvs).all(axis=1)
+    if bad_uv.any():
+        _say(f"[nan-fix] mesh '{name}': {int(bad_uv.sum())} of {len(uvs)} vertices have NaN/Inf UVs -> set to 0")
+        uvs[bad_uv] = 0.0
+    bad = ~np.isfinite(verts).all(axis=1)
+    if bad.any():
+        tris = indices.reshape(-1, 3).copy()
+        hit = bad[tris].any(axis=1)
+        _say(f"[nan-fix] mesh '{name}': {int(bad.sum())} of {len(verts)} vertices have NaN/Inf positions, "
+             f"{int(hit.sum())} of {len(tris)} triangles hidden")
+        good = np.flatnonzero(~bad)
+        verts[bad] = verts[good[0]] if good.size else 0.0
+        for row in np.flatnonzero(hit):
+            keep = [i for i in tris[row] if not bad[i]]
+            tris[row] = keep[0] if keep else tris[row][0]
+        indices = np.ascontiguousarray(tris.reshape(-1), dtype="<u4")
+    return verts, uvs, indices
+
+
+def is_water_mask(mdl, obj) -> bool:
+    """The hidden mesh that keeps water out of the hull: every material it uses is of the game's water_cut_mask class."""
+    mats = getattr(mdl, "materials", None) or []
+    ids = list((getattr(obj, "material_ids", None) or {}).values())
+    return bool(ids) and all(0 <= i < len(mats) and "water_cut" in str(getattr(mats[i], "cls", "") or "").lower()
+                             for i in ids)
+
+
 def _slot_list(mat) -> list:
     """Texture slots by REAL slot index (t0..t10), same source the OBJ/MTL exporter uses."""
     getter = getattr(mat, "getTextureSlots", None)
@@ -355,11 +395,19 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
     node_matrices = {}   # LOCAL matrices (relative to parent bone)
     node_world = {}      # WORLD matrices (parent chain applied)
 
+    # The water mask is not part of the vehicle: neither its mesh nor its (childless) node goes into the .glb.
+    water_masks = {obj.name for obj in mdl if is_water_mask(mdl, obj)}
+    if water_masks:
+        _say("glTF: water mask skipped: " + ", ".join(sorted(water_masks)))
+
     if skeleton is not None:
         nodes_list = skeleton.getNodes()
+        parent_names = {n.parent.name for n in nodes_list if n.parent is not None}
+        nodes_list = [n for n in nodes_list if n.name not in water_masks or n.name in parent_names]
 
         for node in nodes_list:
-            tm = np.array([[float(node.tm[r][c]) for c in range(4)] for r in range(4)], dtype=float)
+            tm = finite_matrix([[float(node.tm[r][c]) for c in range(4)] for r in range(4)],
+                               f"node '{node.name}' local matrix")
             node_matrices[node.name] = tm
 
             r0, r1, r2 = tm[:3, 0].copy(), tm[:3, 1].copy(), tm[:3, 2].copy()
@@ -391,7 +439,7 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
         #   OBJ writer uses exactly that matrix for rigid meshes, so the chain result was always overwritten.
         #   Bring it back only if a skeleton type WITHOUT `wtm` ever has to be exported.
         for n in nodes_list:
-            node_world[n.name] = np.array(n.wtm, dtype=float)
+            node_world[n.name] = finite_matrix(n.wtm, f"node '{n.name}' world matrix")
 
         for node in nodes_list:
             if node.parent is not None and node.parent.name in node_map:
@@ -592,7 +640,7 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
     rebased_names = []
     for obj in mdl:
         faces = obj.faces
-        if len(faces) == 0:
+        if len(faces) == 0 or obj.name in water_masks:
             continue
 
         # ---- gather geometry: each unique vertex id is fetched ONCE, everything else is vectorised ----
@@ -651,6 +699,7 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
 
         verts = np.ascontiguousarray(verts, dtype="<f4")
         uvs = np.ascontiguousarray(uvs, dtype="<f4")
+        verts, uvs, indices = drop_bad_vertices(obj.name, verts, uvs, indices)
 
         pos_acc = add_accessor(verts, ARRAY_BUFFER, FLOAT, "VEC3")
         uv_acc = add_accessor(uvs, ARRAY_BUFFER, FLOAT, "VEC2")
@@ -762,6 +811,16 @@ def export_model_to_gltf(mdl, out_dir: str | Path, export_textures: bool = True)
         wrapper = len(gltf.nodes)
         gltf.nodes.append(Node(name="wt_mirror_z", scale=[1.0, 1.0, -1.0], children=list(gltf.scenes[0].nodes)))
         gltf.scenes[0].nodes = [wrapper]
+
+    # Last guard: material numbers come straight from the game files too (opacity, atest, diff).
+    for m in gltf.materials:
+        pbr = m.pbrMetallicRoughness
+        if pbr.baseColorFactor and not np.isfinite(pbr.baseColorFactor).all():
+            _say(f"[nan-fix] material '{m.name}': NaN/Inf colour -> {pbr.baseColorFactor}")
+            pbr.baseColorFactor = [v if math.isfinite(v) else 1.0 for v in pbr.baseColorFactor]
+        if m.alphaMode == "MASK" and not math.isfinite(m.alphaCutoff):
+            _say(f"[nan-fix] material '{m.name}': NaN/Inf alpha cutoff -> 0.5")
+            m.alphaCutoff = 0.5
 
     blob = b"".join(chunks)
     gltf.buffers[0].byteLength = len(blob)

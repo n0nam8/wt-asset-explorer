@@ -754,6 +754,11 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 
 				self.__autoRaw = None
 
+				if format == 2 and vStride == 16:
+					# checked after decoding, see __shortPosLayout__
+					self.__autoRaw = file.read(vCnt * vStride)
+					file.seek(0, 0)
+
 				if format == 17 and vStride == 32:
 					# Skinned meshes of this layout (the nets of the M1128 and similar): where the position and the UV sit inside the 32 bytes
 					# is not known for certain. Decode with the table's layout now (so nothing is lost if the check fails) and let
@@ -836,11 +841,52 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 
 			if self.__autoRaw is not None:
 				try:
-					self.__autoLayout__()
+					if self.__gvData.getStorageFormat() == 2:
+						self.__shortPosLayout__()
+					else:
+						self.__autoLayout__()
 				except Exception as e:    # never lose the mesh over this check
 					log.log(f"Vertex layout check skipped ({type(e).__name__}: {e}); using the table's layout", LOG_WARN)
 
 			self.__autoRaw = None
+
+		# Storage format 2 with 16 bytes: the table reads the position as 3 floats. On some models (Strela-10M2: ammo,
+		# side glass, nets) that gives NaN, because the position is really 4 x int16 with w = 32767. Only acts when the
+		# float reading is broken; the UV stays where the table has it (byte 12).
+		# One block can hold both kinds (Strela-10M2: the 11 water-mask vertices are real floats), so only the
+		# vertices that carry w = 32767 are re-read.
+		def __shortPosLayout__(self):
+			vCnt = self.__gvData.getVertexCnt()
+			raw = self.__autoRaw
+
+			if not raw or len(raw) < vCnt * 16:
+				return
+
+			bad = ~_np.isfinite(_np.array(self.__verts, dtype=_np.float64)).all(axis=1)
+
+			if bad.mean() < 0.5:
+				return
+
+			words = _np.frombuffer(raw, dtype="<i2", count=vCnt * 8).reshape(vCnt, 8)
+
+			for i in sorted({0, vCnt // 2, vCnt - 1}):
+				log.log(f"Vertex layout 2/16: raw vertex {i}: " + bytes(raw[i * 16:(i + 1) * 16]).hex(" ", 2))
+
+			for byte in (0, 4):
+				first = byte // 2
+
+				packed = words[:, first + 3] == 32767
+
+				if packed.mean() > 0.9:
+					pos = _np.array(self.__verts, dtype=_np.float64)
+					pos[packed] = words[packed, first:first + 3] / 32768.0
+					self.__verts = pos.tolist()
+					log.log(f"Vertex layout 2/16: {int(packed.sum())} of {vCnt} vertices read as int16 at byte {byte}, "
+							f"{int(vCnt - packed.sum())} kept as float")
+					return
+
+			log.log("Vertex layout 2/16: float positions are NaN/Inf and no int16 layout matches; send these lines to get it fixed",
+					LOG_WARN)
 
 		# Picks where the position and the UV sit in a 32-byte skinned vertex. Every candidate field (3 x int16, 3 x half float,
 		# 3 x float at each possible byte) is scored by "mean triangle edge / size of the mesh": a correct position makes the triangles

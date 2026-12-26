@@ -28,7 +28,7 @@ except ImportError:                      # running outside the app (tests)
 
 Say = Callable[[str], None]
 
-FX_WORDS = ["flare", "jet_flame", "gunfire", "propmask"]
+FX_WORDS = ["flare", "jet_flame", "gunfire", "propmask", "water_cull", "water_cut"]   # water_*: the hidden mask that keeps water out of the hull
 _alt = "|".join(re.escape(w) for w in FX_WORDS)
 FX_NODE_RE = re.compile(rf"^(?:{_alt})\d*(?:[._]\d+)*$", re.I)
 FX_MAT_RE = re.compile(rf"(?:{'|'.join(re.escape(w) for w in FX_WORDS if w != 'flare')})", re.I)

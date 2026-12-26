@@ -210,6 +210,103 @@ def _track_trs(R, S, nf, cache=None, key=None):
 
 
 # ----------------------------------------------------------------------------------------------------------------
+# tracks keyed in a higher bone's space
+# ----------------------------------------------------------------------------------------------------------------
+def _node_matrix(n: dict) -> np.ndarray:
+    M = np.eye(4)
+    q = np.asarray(n.get("rotation", (0, 0, 0, 1)), float)
+    M[:3, :3] = _quat_to_mat(q / np.linalg.norm(q)) * np.asarray(n.get("scale", (1, 1, 1)), float)[None, :]
+    M[:3, 3] = n.get("translation", (0, 0, 0))
+    return M
+
+
+# Strela-10M2: gun_piston_01 is the rod from a crank on the turret up to the launcher. The .a2d holds only its angle,
+# nothing moves its upper end, so it has to ride on the gun bone. Applied only to a track converted below.
+RIDES_ON = {"gun_piston_01": "bone_gun"}
+
+
+def _ride(nodes, index, parent, track_names, rot, trans, scale, k, carrier):
+    """Re-keys track `k` so that the part follows `carrier` through the whole clip (first key unchanged)."""
+    track = {n: j for j, n in enumerate(track_names)}
+
+    def world(i, f):
+        M = np.eye(4)
+        while i is not None:
+            j = track.get(nodes[i].get("name"))
+            if j is None:
+                L = _node_matrix(nodes[i])
+            else:
+                q = rot[f, j] / np.linalg.norm(rot[f, j])
+                L = np.eye(4)
+                L[:3, :3] = _quat_to_mat(q) * scale[f, j][None, :]
+                L[:3, 3] = trans[f, j]
+            M, i = L @ M, parent.get(i)
+        return M
+
+    i, c = index[track_names[k]], index[carrier]
+    start = np.linalg.inv(world(c, 0))
+    keys = []
+    for f in range(len(rot)):
+        P = world(parent.get(i), f)
+        L = np.linalg.inv(P) @ world(c, f) @ start @ world(i, f)
+        keys.append((_mat_to_quat(L[:3, :3] / scale[f, k][None, :]), L[:3, 3]))
+    for f, (q, t) in enumerate(keys):
+        rot[f, k], trans[f, k] = q, t
+
+
+def rebase_foreign_tracks(js: dict, track_names: list, rot, trans, scale, say: Say = print):
+    """Some tracks are not keyed against the node's direct parent but against a bone higher up (Strela-10M2:
+    gun_piston_01 / _03 are keyed against the turret, the model has two helper bones in between), so the part jumps out
+    of place as soon as the clip is applied. Recognised only when the first key differs from the node's rest pose AND
+    equals <helper bones> x <rest pose>. Such a track is brought back into the parent's space. -> (rot, trans)"""
+    nodes = js["nodes"]
+    index = {}
+    for i, n in enumerate(nodes):
+        index.setdefault(n.get("name"), i)
+    parent = {c: i for i, n in enumerate(nodes) for c in n.get("children", [])}
+    tracked = set(track_names)
+    rot, trans, scale = np.array(rot, dtype=float), np.array(trans, dtype=float), np.asarray(scale, float)
+    converted = []
+
+    def same_rotation(a, b):
+        return np.abs(a - b).max() < 0.01
+
+    for k, name in enumerate(track_names):
+        i = index.get(name)
+        if i is None:
+            continue
+        rest = _node_matrix(nodes[i])
+        q0 = rot[0, k] / np.linalg.norm(rot[0, k])
+        key = _quat_to_mat(q0) * np.asarray(scale[0, k], float)[None, :]
+        moves = np.ptp(trans[:, k], axis=0).max() > 1e-6
+        if same_rotation(key, rest[:3, :3]) and (not moves or np.abs(trans[0, k] - rest[:3, 3]).max() < 0.01):
+            continue
+        chain, p = np.eye(4), parent.get(i)
+        while p is not None and nodes[p].get("name") not in tracked:    # an animated bone would change over time
+            chain = _node_matrix(nodes[p]) @ chain
+            C = chain[:3, :3]
+            expected = chain @ rest
+            proper = np.abs(C.T @ C - np.eye(3)).max() < 1e-3 and np.linalg.det(C) > 0
+            if (proper and same_rotation(key, expected[:3, :3])
+                    and (not moves or np.abs(trans[0, k] - expected[:3, 3]).max() < 0.01)):
+                for f in range(len(rot)):
+                    q = rot[f, k] / np.linalg.norm(rot[f, k])
+                    rot[f, k] = _mat_to_quat(C.T @ _quat_to_mat(q))
+                trans[:, k] = (trans[:, k] - chain[:3, 3]) @ C if moves else rest[:3, 3]
+                say(f"  animation track '{name}' is keyed against '{nodes[parent[p]].get('name') if p in parent else 'the root'}'"
+                    ", not its direct parent -> converted")
+                converted.append((k, name))
+                break
+            p = parent.get(p)
+    for k, name in converted:                       # after all conversions: a carrier's chain must be final
+        carrier = RIDES_ON.get(name)
+        if carrier and carrier in index:
+            _ride(nodes, index, parent, track_names, rot, trans, scale, k, carrier)
+            say(f"  animation track '{name}' now moves with '{carrier}'")
+    return rot, trans
+
+
+# ----------------------------------------------------------------------------------------------------------------
 # GLB
 # ----------------------------------------------------------------------------------------------------------------
 def read_glb(path):
@@ -244,6 +341,9 @@ def add_animation(js: dict, binb: bytearray, a2d: A2d, name: str, say: Say = pri
     decoded:      acl_decode() result of this a2d, so splitting into many clips decodes it once.
     A clip without any channel is not written (returns 0)."""
     tr = decoded if decoded is not None else acl_decode(a2d.acl_blob)
+    if not tr.get("_rebased"):                       # once per decode: the named clips reuse the same arrays
+        tr["rot"], tr["trans"] = rebase_foreign_tracks(js, a2d.track_names, tr["rot"], tr["trans"], tr["scale"], say)
+        tr["_rebased"] = True
     rot, trans, scale, rate = tr["rot"], tr["trans"], tr["scale"], tr["rate"]
     f0, f1 = frame_range if frame_range else (0, rot.shape[0] - 1)
     nf = f1 - f0 + 1
@@ -257,8 +357,9 @@ def add_animation(js: dict, binb: bytearray, a2d: A2d, name: str, say: Say = pri
         while len(binb) % 4:
             binb.append(0)
         start = len(binb)
-        binb.extend(np.ascontiguousarray(arr, "<f4").tobytes())
-        js.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": start, "byteLength": int(arr.nbytes)})
+        data = np.ascontiguousarray(arr, "<f4").tobytes()
+        binb.extend(data)
+        js.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": start, "byteLength": len(data)})
         acc = {"bufferView": len(js["bufferViews"]) - 1, "componentType": 5126, "count": int(len(arr)), "type": typ}
         if typ == "SCALAR":
             acc["min"], acc["max"] = [float(arr.min())], [float(arr.max())]
